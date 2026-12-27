@@ -1,98 +1,96 @@
-"""OBSIDIAN X - Etape 1 : lecture des soldes DEMO et REEL. Aucun ordre n'est envoye."""
-import asyncio
-import hmac
-import json
 import os
-import time
-
-import websockets
-from fastapi import FastAPI, Header, HTTPException
+import asyncio
+from fastapi import FastAPI
+from fastapi.responses import HTMLResponse
+import uvicorn
+from pocketoptionapi_async import AsyncPocketOptionClient
 
 app = FastAPI()
 
-KEY = os.environ.get("BOT_API_KEY", "")
-# Trames completes 42["auth",{...}], une par compte.
-# Adresses issues de bibliotheques non officielles : a verifier.
-ACCOUNTS = {
-    "demo": (1, os.environ.get("PO_SSID_DEMO", "").strip(),
-             "wss://demo-api-eu.po.market/socket.io/?EIO=4&transport=websocket"),
-    "real": (0, os.environ.get("PO_SSID_REAL", "").strip(),
-             "wss://api-eu.po.market/socket.io/?EIO=4&transport=websocket"),
+# Récupération sécurisée des SSID depuis les réglages de Render
+SSID_DEMO = os.getenv("SSID_DEMO", "")
+SSID_REAL = os.getenv("SSID_REAL", "")
+
+# Variables pour stocker les soldes en mémoire
+etat_bot = {
+    "statut": "En attente de configuration SSID",
+    "solde_demo": 0.0,
+    "solde_reel": 0.0,
+    "actif_surveille": "EURUSD_otc",
+    "dernier_prix": 0.0
 }
 
+async def boucle_trading():
+    """Tâche de fond qui tourne en continu pour surveiller les comptes et le marché."""
+    while True:
+        try:
+            if SSID_DEMO:
+                client_demo = AsyncPocketOptionClient(ssid=SSID_DEMO, is_demo=True)
+                await client_demo.connect()
+                solde_d = await client_demo.get_balance()
+                etat_bot["solde_demo"] = solde_d
+                
+                # Exemple de lecture du prix en direct sur un actif OTC
+                # candles = await client_demo.get_candles("EURUSD_otc", 60, 10)
+                # if candles:
+                #     etat_bot["dernier_prix"] = candles[-1]["close"]
+                
+                await client_demo.disconnect()
 
-def check(auth):
-    if not KEY or not hmac.compare_digest((auth or "").encode(), f"Bearer {KEY}".encode()):
-        raise HTTPException(401, "Non autorise")
+            if SSID_REAL:
+                client_real = AsyncPocketOptionClient(ssid=SSID_REAL, is_demo=False)
+                await client_real.connect()
+                solde_r = await client_real.get_balance()
+                etat_bot["solde_reel"] = solde_r
+                await client_real.disconnect()
 
+            if SSID_DEMO or SSID_REAL:
+                etat_bot["statut"] = "Connecté et actif"
 
-def auth_matches(frame, demo):
-    if not frame.startswith('42["auth",'):
-        return False
-    try:
-        return json.loads(frame[2:])[1].get("isDemo") == demo
-    except (ValueError, IndexError, AttributeError):
-        return False
+        except Exception as e:
+            etat_bot["statut"] = f"Erreur de connexion : {str(e)}"
+        
+        # Pause de 10 secondes avant la prochaine mise à jour (évite le blocage par le serveur)
+        await asyncio.sleep(10)
 
+@app.on_event("startup")
+async def demarrage():
+    # Lance la surveillance en arrière-plan dès que le serveur Render démarre
+    asyncio.create_task(boucle_trading())
 
-async def fetch_balance(demo, ssid, url):
-    async with websockets.connect(
-        url, additional_headers={"Origin": "https://pocketoption.com"}
-    ) as ws:
-        await ws.recv()
-        await ws.send("40")
-        await ws.recv()
-        await ws.send(ssid)
-        while True:
-            msg = await ws.recv()
-            if isinstance(msg, bytes):
-                msg = msg.decode("utf-8", errors="ignore")
-            if msg == "2":
-                await ws.send("3")
-                continue
-            if msg.startswith("{") and '"balance"' in msg:
-                data = json.loads(msg)
-                if data.get("isDemo") == demo:
-                    return float(data["balance"])
+@app.get("/", response_class=HTMLResponse)
+async def accueil():
+    """Interface web affichant tes soldes et l'état du robot."""
+    html = f"""
+    <html>
+        <head>
+            <title>Mon Robot Pocket Option</title>
+            <meta http-equiv="refresh" content="10">
+            <style>
+                body {{ font-family: Arial, sans-serif; background-color: #121212; color: white; text-align: center; padding-top: 50px; }}
+                .carte {{ background: #1e1e1e; padding: 20px; margin: 15px auto; width: 320px; border-radius: 10px; box-shadow: 0 4px 8px rgba(0,0,0,0.3); }}
+                .montant {{ font-size: 24px; font-weight: bold; color: #00e676; }}
+            </style>
+        </head>
+        <body>
+            <h1>Tableau de Bord Trading</h1>
+            <div class="carte">
+                <p>Statut : <strong>{etat_bot['statut']}</strong></p>
+            </div>
+            <div class="carte">
+                <p>Solde Compte Démo</p>
+                <p class="montant">{etat_bot['solde_demo']} $</p>
+            </div>
+            <div class="carte">
+                <p>Solde Compte Réel</p>
+                <p class="montant">{etat_bot['solde_reel']} $</p>
+            </div>
+        </body>
+    </html>
+    """
+    return html
 
+if __name__ == "__main__":
+    port = int(os.environ.get("PORT", 8000))
+    uvicorn.run(app, host="0.0.0.0", port=port)
 
-async def read_account(demo, ssid, url):
-    result = {"connected": False, "balance": None, "error": None}
-    if not auth_matches(ssid, demo):
-        result["error"] = "Session absente ou mauvais type de compte"
-        return result
-    try:
-        result["balance"] = await asyncio.wait_for(fetch_balance(demo, ssid, url), timeout=15)
-        result["connected"] = True
-    except Exception as exc:  # seul le type est renvoye, jamais le secret
-        result["error"] = f"Connexion non confirmee ({type(exc).__name__})"
-    return result
-
-
-async def read_state():
-    demo, real = await asyncio.gather(*(read_account(*ACCOUNTS[n]) for n in ("demo", "real")))
-    return {"demo": demo, "real": real, "running": False, "trades": [],
-            "checked_at": time.strftime("%Y-%m-%d %H:%M:%S UTC", time.gmtime())}
-
-
-@app.get("/health")
-def health():
-    return {"ok": True}
-
-
-@app.get("/status")
-async def status(authorization: str = Header(None)):
-    check(authorization)
-    return await read_state()
-
-
-@app.post("/start")
-def start(authorization: str = Header(None)):
-    check(authorization)
-    raise HTTPException(503, "Trading automatique pas encore active")
-
-
-@app.post("/stop")
-def stop(authorization: str = Header(None)):
-    check(authorization)
-    return {"running": False}
